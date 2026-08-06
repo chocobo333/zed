@@ -208,10 +208,14 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
+        Self::offset_from_utf16_in(&self.content, offset)
+    }
+
+    fn offset_from_utf16_in(text: &str, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
 
-        for ch in self.content.chars() {
+        for ch in text.chars() {
             if utf16_count >= offset {
                 break;
             }
@@ -220,6 +224,15 @@ impl TextInput {
         }
 
         utf8_offset
+    }
+
+    fn selected_range_from_utf16(
+        replacement_start: usize,
+        text: &str,
+        range: &Range<usize>,
+    ) -> Range<usize> {
+        replacement_start + Self::offset_from_utf16_in(text, range.start)
+            ..replacement_start + Self::offset_from_utf16_in(text, range.end)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -355,8 +368,7 @@ impl EntityInputHandler for TextInput {
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
+            .map(|new_range| Self::selected_range_from_utf16(range.start, new_text, new_range))
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         cx.notify();
@@ -395,6 +407,19 @@ impl EntityInputHandler for TextInput {
         assert_eq!(last_layout.text, self.content);
         let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
         Some(self.offset_to_utf16(utf8_index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextInput;
+
+    #[test]
+    fn ime_selection_is_relative_to_replacement_text() {
+        assert_eq!(
+            TextInput::selected_range_from_utf16(100, "a日本😀", &(3..5)),
+            107..111
+        );
     }
 }
 
