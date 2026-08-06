@@ -18,7 +18,16 @@ mod screen_capture;
 mod metal_atlas;
 pub mod metal_renderer;
 
+#[cfg(feature = "wgpu-renderer")]
+mod wgpu_renderer;
+#[cfg(not(feature = "wgpu-renderer"))]
 use metal_renderer as renderer;
+#[cfg(not(feature = "wgpu-renderer"))]
+pub use metal_renderer::{SharedMetalContext, shared_metal_context};
+#[cfg(feature = "wgpu-renderer")]
+use wgpu_renderer as renderer;
+#[cfg(feature = "wgpu-renderer")]
+pub use wgpu_renderer::{SharedWgpuContext, shared_wgpu_context};
 
 #[cfg(feature = "font-kit")]
 mod open_type;

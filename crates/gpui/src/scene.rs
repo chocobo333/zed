@@ -22,6 +22,10 @@ pub type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+/// Opaque renderer-owned texture identifier. GPU texture objects never enter the scene.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalTextureId(pub u64);
+
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
 /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
@@ -769,8 +773,15 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub source: PaintSurfaceSource,
+}
+
+#[derive(Clone, Debug)]
+#[allow(missing_docs)]
+pub enum PaintSurfaceSource {
     #[cfg(target_os = "macos")]
-    pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    CoreVideo(core_video::pixel_buffer::CVPixelBuffer),
+    External(ExternalTextureId),
 }
 
 impl From<PaintSurface> for Primitive {

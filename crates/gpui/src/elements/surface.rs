@@ -1,6 +1,7 @@
 use crate::{
-    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    ObjectFit, Pixels, Style, StyleRefinement, Styled, Window,
+    App, Bounds, DevicePixels, Element, ElementId, ExternalTextureId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels, Size, Style, StyleRefinement,
+    Styled, Window,
 };
 #[cfg(target_os = "macos")]
 use core_video::pixel_buffer::CVPixelBuffer;
@@ -12,6 +13,13 @@ pub enum SurfaceSource {
     /// A macOS image buffer from CoreVideo
     #[cfg(target_os = "macos")]
     Surface(CVPixelBuffer),
+    /// A renderer-owned GPU texture, referenced only by opaque ID.
+    External {
+        /// Registry identifier.
+        id: ExternalTextureId,
+        /// Source texture size in device pixels.
+        size: Size<DevicePixels>,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -33,6 +41,15 @@ pub struct Surface {
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
+        object_fit: ObjectFit::Contain,
+        style: Default::default(),
+    }
+}
+
+/// Create a surface backed by a texture registered with the active renderer.
+pub fn external_surface(id: ExternalTextureId, size: Size<DevicePixels>) -> Surface {
+    Surface {
+        source: SurfaceSource::External { id, size },
         object_fit: ObjectFit::Contain,
         style: Default::default(),
     }
@@ -99,6 +116,10 @@ impl Element for Surface {
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
+            }
+            SurfaceSource::External { id, size } => {
+                let new_bounds = self.object_fit.get_bounds(bounds, *size);
+                window.paint_external_surface(new_bounds, *id);
             }
             #[allow(unreachable_patterns)]
             _ => {}

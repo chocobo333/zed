@@ -1,17 +1,46 @@
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, Path, Point,
-    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite,
-    Underline, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, DevicePixels, ExternalTextureId, GpuSpecs,
+    MonochromeSprite, PaintSurface, PaintSurfaceSource, Path, Point, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
+    get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+struct ExternalTextureEntry {
+    view: wgpu::TextureView,
+    params: Option<wgpu::Buffer>,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
+/// Renderer-owned mapping from opaque scene IDs to wgpu texture views.
+#[derive(Clone, Default)]
+pub struct ExternalTextureRegistry(Arc<Mutex<HashMap<ExternalTextureId, ExternalTextureEntry>>>);
+
+impl ExternalTextureRegistry {
+    pub fn register(&self, id: ExternalTextureId, view: wgpu::TextureView) {
+        self.0.lock().unwrap().insert(
+            id,
+            ExternalTextureEntry {
+                view,
+                params: None,
+                bind_group: None,
+            },
+        );
+    }
+
+    pub fn remove(&self, id: ExternalTextureId) {
+        self.0.lock().unwrap().remove(&id);
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -156,6 +185,7 @@ pub struct WgpuRenderer {
     last_error: Arc<Mutex<Option<String>>>,
     failed_frame_count: u32,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    external_textures: ExternalTextureRegistry,
     surface_configured: bool,
     needs_redraw: bool,
 }
@@ -486,6 +516,7 @@ impl WgpuRenderer {
             last_error,
             failed_frame_count: 0,
             device_lost: context.device_lost_flag(),
+            external_textures: ExternalTextureRegistry::default(),
             surface_configured: true,
             needs_redraw: false,
         })
@@ -1066,6 +1097,10 @@ impl WgpuRenderer {
         &self.atlas
     }
 
+    pub fn external_textures(&self) -> ExternalTextureRegistry {
+        self.external_textures.clone()
+    }
+
     pub fn supports_dual_source_blending(&self) -> bool {
         self.dual_source_blending
     }
@@ -1304,10 +1339,8 @@ impl WgpuRenderer {
                                 &mut instance_offset,
                                 &mut pass,
                             ),
-                        PrimitiveBatch::Surfaces(_surfaces) => {
-                            // Surfaces are macOS-only for video playback
-                            // Not implemented for Linux/wgpu
-                            true
+                        PrimitiveBatch::Surfaces(range) => {
+                            self.draw_surfaces(&scene.surfaces[range], &mut pass)
                         }
                     };
                     if !ok {
@@ -1337,6 +1370,70 @@ impl WgpuRenderer {
             frame.present();
             return true;
         }
+    }
+
+    fn draw_surfaces(&self, surfaces: &[PaintSurface], pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let resources = self.resources();
+        let mut entries = self.external_textures.0.lock().unwrap();
+
+        for surface in surfaces {
+            let PaintSurfaceSource::External(id) = surface.source else {
+                continue;
+            };
+            let Some(entry) = entries.get_mut(&id) else {
+                continue;
+            };
+
+            if entry.params.is_none() {
+                let params = resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("external_texture_params"),
+                    size: std::mem::size_of::<SurfaceParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = resources
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("external_texture_bind_group"),
+                        layout: &resources.bind_group_layouts.surfaces,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: params.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&entry.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&entry.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                            },
+                        ],
+                    });
+                entry.params = Some(params);
+                entry.bind_group = Some(bind_group);
+            }
+
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            resources.queue.write_buffer(
+                entry.params.as_ref().unwrap(),
+                0,
+                bytemuck::bytes_of(&params),
+            );
+            pass.set_pipeline(&resources.pipelines.surfaces);
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            pass.set_bind_group(1, entry.bind_group.as_ref().unwrap(), &[]);
+            pass.draw(0..4, 0..1);
+        }
+        true
     }
 
     fn draw_quads(

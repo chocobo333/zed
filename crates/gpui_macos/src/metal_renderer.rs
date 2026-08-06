@@ -8,8 +8,8 @@ use cocoa::{
 };
 use gpui::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
-    Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
-    Surface, Underline, point, size,
+    PaintSurfaceSource, Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene,
+    Shadow, Size, Surface, Underline, WindowId, point, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -27,7 +27,13 @@ use metal::{
 use objc::{self, msg_send, sel, sel_impl};
 use parking_lot::Mutex;
 
-use std::{cell::Cell, ffi::c_void, mem, ptr, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::c_void,
+    mem, ptr,
+    sync::Arc,
+};
 
 // Exported to metal
 pub(crate) type PointF = gpui::Point<f32>;
@@ -43,14 +49,57 @@ const PATH_SAMPLE_COUNT: u32 = 4;
 pub(crate) type Context = Arc<Mutex<InstanceBufferPool>>;
 pub(crate) type Renderer = MetalRenderer;
 
+#[derive(Clone, Default)]
+pub struct ExternalMetalTextureRegistry(
+    Arc<Mutex<HashMap<gpui::ExternalTextureId, metal::Texture>>>,
+);
+
+impl ExternalMetalTextureRegistry {
+    pub fn register(&self, id: gpui::ExternalTextureId, texture: metal::Texture) {
+        self.0.lock().insert(id, texture);
+    }
+
+    pub fn remove(&self, id: gpui::ExternalTextureId) {
+        self.0.lock().remove(&id);
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedMetalContext {
+    pub device: metal::Device,
+    pub queue: metal::CommandQueue,
+    pub external_textures: ExternalMetalTextureRegistry,
+}
+
+thread_local! {
+    static SHARED_METAL_CONTEXTS: RefCell<HashMap<WindowId, SharedMetalContext>> = RefCell::default();
+}
+
+pub fn shared_metal_context(window_id: WindowId) -> Option<SharedMetalContext> {
+    SHARED_METAL_CONTEXTS.with(|contexts| contexts.borrow().get(&window_id).cloned())
+}
+
 pub(crate) unsafe fn new_renderer(
     context: self::Context,
+    window_id: WindowId,
     _native_window: *mut c_void,
     _native_view: *mut c_void,
     _bounds: gpui::Size<f32>,
     transparent: bool,
 ) -> Renderer {
-    MetalRenderer::new(context, transparent)
+    let mut renderer = MetalRenderer::new(context, transparent);
+    SHARED_METAL_CONTEXTS.with(|contexts| {
+        contexts.borrow_mut().insert(
+            window_id,
+            SharedMetalContext {
+                device: renderer.device.clone(),
+                queue: renderer.command_queue.clone(),
+                external_textures: renderer.external_textures.clone(),
+            },
+        );
+    });
+    renderer.window_id = Some(window_id);
+    renderer
 }
 
 pub(crate) struct InstanceBufferPool {
@@ -109,6 +158,7 @@ impl InstanceBufferPool {
 }
 
 pub(crate) struct MetalRenderer {
+    window_id: Option<WindowId>,
     device: metal::Device,
     layer: Option<metal::MetalLayer>,
     is_apple_gpu: bool,
@@ -125,11 +175,13 @@ pub(crate) struct MetalRenderer {
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
+    external_surfaces_pipeline_state: metal::RenderPipelineState,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
+    external_textures: ExternalMetalTextureRegistry,
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
     path_sample_count: u32,
@@ -322,6 +374,14 @@ impl MetalRenderer {
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let external_surfaces_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "external_surfaces",
+            "surface_vertex",
+            "external_surface_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
@@ -329,6 +389,7 @@ impl MetalRenderer {
             CVMetalTextureCache::new(None, device.clone(), None).unwrap();
 
         Self {
+            window_id: None,
             device,
             layer,
             presents_with_transaction: false,
@@ -344,10 +405,12 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            external_surfaces_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
+            external_textures: ExternalMetalTextureRegistry::default(),
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
@@ -440,7 +503,11 @@ impl MetalRenderer {
     }
 
     pub fn destroy(&self) {
-        // nothing to do
+        if let Some(window_id) = self.window_id {
+            SHARED_METAL_CONTEXTS.with(|contexts| {
+                contexts.borrow_mut().remove(&window_id);
+            });
+        }
     }
 
     pub fn draw(&mut self, scene: &Scene) {
@@ -1475,7 +1542,6 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
     ) -> bool {
-        command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
         command_encoder.set_vertex_buffer(
             SurfaceInputIndex::Vertices as u64,
             Some(&self.unit_vertices),
@@ -1488,38 +1554,71 @@ impl MetalRenderer {
         );
 
         for surface in surfaces {
-            let texture_size = size(
-                DevicePixels::from(surface.image_buffer.get_width() as i32),
-                DevicePixels::from(surface.image_buffer.get_height() as i32),
-            );
-
-            assert_eq!(
-                surface.image_buffer.get_pixel_format(),
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            );
-
-            let y_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
-                    None,
-                    MTLPixelFormat::R8Unorm,
-                    surface.image_buffer.get_width_of_plane(0),
-                    surface.image_buffer.get_height_of_plane(0),
-                    0,
-                )
-                .unwrap();
-            let cb_cr_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
-                    None,
-                    MTLPixelFormat::RG8Unorm,
-                    surface.image_buffer.get_width_of_plane(1),
-                    surface.image_buffer.get_height_of_plane(1),
-                    1,
-                )
-                .unwrap();
+            let texture_size = match &surface.source {
+                PaintSurfaceSource::CoreVideo(image_buffer) => {
+                    assert_eq!(
+                        image_buffer.get_pixel_format(),
+                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    );
+                    let y_texture = self
+                        .core_video_texture_cache
+                        .create_texture_from_image(
+                            image_buffer.as_concrete_TypeRef(),
+                            None,
+                            MTLPixelFormat::R8Unorm,
+                            image_buffer.get_width_of_plane(0),
+                            image_buffer.get_height_of_plane(0),
+                            0,
+                        )
+                        .unwrap();
+                    let cb_cr_texture = self
+                        .core_video_texture_cache
+                        .create_texture_from_image(
+                            image_buffer.as_concrete_TypeRef(),
+                            None,
+                            MTLPixelFormat::RG8Unorm,
+                            image_buffer.get_width_of_plane(1),
+                            image_buffer.get_height_of_plane(1),
+                            1,
+                        )
+                        .unwrap();
+                    command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
+                    command_encoder.set_fragment_texture(
+                        SurfaceInputIndex::YTexture as u64,
+                        unsafe {
+                            let texture = CVMetalTextureGetTexture(y_texture.as_concrete_TypeRef());
+                            Some(metal::TextureRef::from_ptr(texture as *mut _))
+                        },
+                    );
+                    command_encoder.set_fragment_texture(
+                        SurfaceInputIndex::CbCrTexture as u64,
+                        unsafe {
+                            let texture =
+                                CVMetalTextureGetTexture(cb_cr_texture.as_concrete_TypeRef());
+                            Some(metal::TextureRef::from_ptr(texture as *mut _))
+                        },
+                    );
+                    size(
+                        DevicePixels::from(image_buffer.get_width() as i32),
+                        DevicePixels::from(image_buffer.get_height() as i32),
+                    )
+                }
+                PaintSurfaceSource::External(id) => {
+                    let Some(texture) = self.external_textures.0.lock().get(id).cloned() else {
+                        continue;
+                    };
+                    command_encoder
+                        .set_render_pipeline_state(&self.external_surfaces_pipeline_state);
+                    command_encoder.set_fragment_texture(
+                        SurfaceInputIndex::YTexture as u64,
+                        Some(texture.as_ref()),
+                    );
+                    size(
+                        DevicePixels::from(texture.width() as i32),
+                        DevicePixels::from(texture.height() as i32),
+                    )
+                }
+            };
 
             align_offset(instance_offset);
             let next_offset = *instance_offset + mem::size_of::<Surface>();
@@ -1537,16 +1636,6 @@ impl MetalRenderer {
                 mem::size_of_val(&texture_size) as u64,
                 &texture_size as *const Size<DevicePixels> as *const _,
             );
-            // let y_texture = y_texture.get_texture().unwrap().
-            command_encoder.set_fragment_texture(SurfaceInputIndex::YTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(y_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
-            });
-            command_encoder.set_fragment_texture(SurfaceInputIndex::CbCrTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(cb_cr_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
-            });
-
             unsafe {
                 let buffer_contents = (instance_buffer.metal_buffer.contents() as *mut u8)
                     .add(*instance_offset)
@@ -1564,6 +1653,16 @@ impl MetalRenderer {
             *instance_offset = next_offset;
         }
         true
+    }
+}
+
+impl Drop for MetalRenderer {
+    fn drop(&mut self) {
+        if let Some(window_id) = self.window_id {
+            SHARED_METAL_CONTEXTS.with(|contexts| {
+                contexts.borrow_mut().remove(&window_id);
+            });
+        }
     }
 }
 
